@@ -8,6 +8,7 @@ import { ALL_FORUM_REFS, forumRssUrl } from "./forums.js";
 import {
   extractStaticIds,
   extractVerdict,
+  extractVerdictInfo,
   fetchForum,
   fetchThreadPosts,
   parseRss,
@@ -16,12 +17,14 @@ import {
 import {
   findMatchingUsers,
   getComplaintByThread,
+  heartbeat,
   insertNotification,
   listOpenComplaints,
+  logBot,
   setStatus,
   upsertComplaint,
 } from "./db.js";
-import { dmNewComplaint, dmVerdict } from "./notify.js";
+import { dmNewComplaint, dmVerdict, drainDmCounter } from "./notify.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
@@ -33,10 +36,14 @@ export async function pollOnce(client: Client): Promise<void> {
   const startedAt = Date.now();
   let newThreads = 0;
   let resolved = 0;
+  let firstLatency: number | null = null;
+  let cycleOk = true;
   try {
     for (const ref of ALL_FORUM_REFS) {
       try {
+        const t0 = Date.now();
         const xml = await fetchForum(forumRssUrl(ref.nodeId));
+        if (firstLatency === null) firstLatency = Date.now() - t0;
         await sleep(config.fetchDelayMs);
         const items = parseRss(xml).slice(0, 25);
         for (const item of items) {
@@ -46,16 +53,20 @@ export async function pollOnce(client: Client): Promise<void> {
           await sleep(150);
         }
       } catch (err) {
-        console.error(`[poller] Ошибка раздела ${ref.nodeId}:`, (err as Error).message);
+        cycleOk = false;
+        const msg = `Ошибка раздела ${ref.nodeId}: ${(err as Error).message}`;
+        console.error(`[poller] ${msg}`);
+        await logBot("error", msg);
       }
     }
     // Перепроверка открытых жалоб: страница могла получить вердикт без смены раздела.
     resolved += await recheckOpenComplaints(client);
-    console.log(
-      `[poller] Цикл за ${((Date.now() - startedAt) / 1000).toFixed(0)}с: новых тем ${newThreads}, вердиктов ${resolved}`,
-    );
+    const summary = `Цикл за ${((Date.now() - startedAt) / 1000).toFixed(0)}с: новых тем ${newThreads}, вердиктов ${resolved}`;
+    console.log(`[poller] ${summary}`);
+    await logBot(cycleOk ? "ok" : "warn", summary);
   } finally {
     running = false;
+    await heartbeat({ ok: cycleOk, latencyMs: firstLatency, dmSent: drainDmCounter() });
   }
 }
 
@@ -130,9 +141,8 @@ async function processItem(
         title: item.title,
         url: item.link,
         serverId,
-        kind,
-        author: item.author,
         staticIds,
+        createdAt: item.pubDate,
       });
     }
   }
@@ -141,10 +151,13 @@ async function processItem(
 
 async function resolveWithVerdict(client: Client, complaintId: number, threadId: number, link: string): Promise<void> {
   let verdict: string | null = null;
+  let admin: string | null = null;
   try {
     const posts = await fetchThreadPosts(link);
     await sleep(config.fetchDelayMs);
-    verdict = extractVerdict(posts);
+    const info = extractVerdictInfo(posts);
+    verdict = info?.text ?? null;
+    admin = info?.author ?? null;
   } catch (err) {
     console.warn(`[poller] Не удалось прочитать вердикт из ${link}:`, (err as Error).message);
   }
@@ -167,10 +180,11 @@ async function resolveWithVerdict(client: Client, complaintId: number, threadId:
         title: complaint.title,
         url: link,
         serverId: complaint.server_id,
-        kind: complaint.kind,
-        author: complaint.author,
         staticIds: complaint.static_ids,
+        createdAt: complaint.created_at,
+        resolvedAt: complaint.resolved_at,
         verdict: verdict ?? "Жалоба рассмотрена администрацией.",
+        admin,
       });
     }
   }
