@@ -2,6 +2,7 @@ import { Client, Events, REST, Routes, SlashCommandBuilder, type Interaction } f
 import { config } from "./config.js";
 import { query } from "./db.js";
 import { SERVERS } from "./forums.js";
+import { handleButton, handleModal, handleSetup, setupCommand } from "./setup.js";
 
 const commands = [
   new SlashCommandBuilder()
@@ -9,6 +10,7 @@ const commands = [
     .setDescription("Привязать аккаунт RMRP Tracker — получить ссылку для входа на сайт"),
   new SlashCommandBuilder().setName("track").setDescription("Твои отслеживаемые Static ID"),
   new SlashCommandBuilder().setName("status").setDescription("Статус мониторинга форума"),
+  setupCommand,
 ];
 
 export async function registerCommands(client: Client, clientId: string): Promise<void> {
@@ -17,8 +19,20 @@ export async function registerCommands(client: Client, clientId: string): Promis
   console.log(`[commands] Зарегистрировано команд: ${commands.length}`);
 
   client.on(Events.InteractionCreate, async (interaction: Interaction) => {
-    if (!interaction.isChatInputCommand()) return;
     try {
+      if (interaction.isButton()) {
+        await handleButton(interaction);
+        return;
+      }
+      if (interaction.isModalSubmit()) {
+        await handleModal(interaction);
+        return;
+      }
+      if (!interaction.isChatInputCommand()) return;
+      if (interaction.commandName === "setup") {
+        await handleSetup(interaction);
+        return;
+      }
       if (interaction.commandName === "link") {
         await interaction.reply({
           content: `Войди на сайте по ссылке — твой Discord привяжется автоматически:\n${config.siteUrl}/login`,
