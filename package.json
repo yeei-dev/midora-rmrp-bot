@@ -1,0 +1,25 @@
+{
+  "name": "midora-rmrp-bot",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Discord-бот RMRP Tracker: мониторинг жалоб на форуме forum.rmrp.ru по Static ID и уведомления игрокам.",
+  "type": "module",
+  "main": "dist/index.js",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "dev": "tsc -p tsconfig.json --watch & node --watch dist/index.js",
+    "poll-once": "node dist/poll-once.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@neondatabase/serverless": "^0.10.4",
+    "discord.js": "^14.16.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.29",
+    "typescript": "^5.8.3"
+  }
+}
