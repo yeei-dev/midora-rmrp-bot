@@ -23,6 +23,9 @@ export type ComplaintRow = {
   static_ids: string[];
   status: string;
   verdict: string | null;
+  created_at: string;
+  updated_at: string;
+  resolved_at: string | null;
 };
 
 export async function upsertComplaint(input: {
@@ -121,4 +124,69 @@ export async function setStatus(id: number, status: "new" | "in_review" | "resol
      WHERE id = $1`,
     [id, status, verdict ?? null],
   );
+}
+
+/* ---------- Мониторинг самого бота (админ-панель сайта) ---------- */
+
+/** Гарантирует наличие таблиц мониторинга (на случай запуска бота раньше сайта). */
+export async function ensureMonitorTables(): Promise<void> {
+  // Neon не принимает несколько команд за один запрос — по одному выражению.
+  await query(`CREATE TABLE IF NOT EXISTS bot_status (
+    id INTEGER PRIMARY KEY,
+    last_poll_at TIMESTAMPTZ,
+    last_ok BOOLEAN,
+    latency_ms INTEGER,
+    complaints_total INTEGER,
+    notifications_sent INTEGER,
+    dm_sent INTEGER,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await query(`CREATE TABLE IF NOT EXISTS bot_logs (
+    id BIGSERIAL PRIMARY KEY,
+    level TEXT NOT NULL DEFAULT 'info',
+    message TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await query(`CREATE INDEX IF NOT EXISTS bot_logs_created_idx ON bot_logs(created_at DESC)`);
+}
+
+/** Heartbeat после цикла поллинга: время, задержка форума, счётчики. */
+export async function heartbeat(input: {
+  ok: boolean;
+  latencyMs: number | null;
+  notificationsSent?: number;
+  dmSent?: number;
+}): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO bot_status (id, last_poll_at, last_ok, latency_ms, complaints_total, notifications_sent, dm_sent, updated_at)
+       VALUES (1, now(), $1, $2,
+               (SELECT count(*) FROM complaints),
+               COALESCE((SELECT count(*) FROM notifications), 0),
+               $3, now())
+       ON CONFLICT (id) DO UPDATE SET
+         last_poll_at = now(),
+         last_ok = EXCLUDED.last_ok,
+         latency_ms = EXCLUDED.latency_ms,
+         complaints_total = EXCLUDED.complaints_total,
+         notifications_sent = EXCLUDED.notifications_sent,
+         dm_sent = bot_status.dm_sent + EXCLUDED.dm_sent,
+         updated_at = now()`,
+      [input.ok, input.latencyMs, input.dmSent ?? 0],
+    );
+  } catch (err) {
+    console.warn("[db] heartbeat не записался:", (err as Error).message);
+  }
+}
+
+/** Строка в «консоль» админ-панели. Храним не более 500 последних записей. */
+export async function logBot(level: "info" | "ok" | "warn" | "error", message: string): Promise<void> {
+  try {
+    await query(`INSERT INTO bot_logs (level, message) VALUES ($1, $2)`, [level, message.slice(0, 900)]);
+    await query(
+      `DELETE FROM bot_logs WHERE id < (SELECT COALESCE(MAX(id), 0) FROM bot_logs) - 500`,
+    );
+  } catch {
+    /* лог не критичен */
+  }
 }
