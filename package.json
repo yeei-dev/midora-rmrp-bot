@@ -16,10 +16,12 @@
   },
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",
-    "discord.js": "^14.16.0"
+    "discord.js": "^14.16.0",
+    "qrcode": "^1.5.4"
   },
   "devDependencies": {
     "@types/node": "^22.15.29",
+    "@types/qrcode": "^1.5.5",
     "typescript": "^5.8.3"
   }
 }
