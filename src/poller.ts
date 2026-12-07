@@ -1,0 +1,210 @@
+/**
+ * Цикл мониторинга форума: опрос RSS всех разделов жалоб,
+ * обработка новых тем, отлов вердиктов.
+ */
+import type { Client } from "discord.js";
+import { config } from "./config.js";
+import { ALL_FORUM_REFS, forumRssUrl } from "./forums.js";
+import {
+  extractStaticIds,
+  extractVerdict,
+  fetchForum,
+  fetchThreadPosts,
+  parseRss,
+  type RssItem,
+} from "./parser.js";
+import {
+  findMatchingUsers,
+  getComplaintByThread,
+  insertNotification,
+  listOpenComplaints,
+  setStatus,
+  upsertComplaint,
+} from "./db.js";
+import { dmNewComplaint, dmVerdict } from "./notify.js";
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+let running = false;
+
+export async function pollOnce(client: Client): Promise<void> {
+  if (running) return;
+  running = true;
+  const startedAt = Date.now();
+  let newThreads = 0;
+  let resolved = 0;
+  try {
+    for (const ref of ALL_FORUM_REFS) {
+      try {
+        const xml = await fetchForum(forumRssUrl(ref.nodeId));
+        await sleep(config.fetchDelayMs);
+        const items = parseRss(xml).slice(0, 25);
+        for (const item of items) {
+          const outcome = await processItem(client, ref.serverId, ref.kind, item);
+          if (outcome === "new") newThreads++;
+          if (outcome === "resolved") resolved++;
+          await sleep(150);
+        }
+      } catch (err) {
+        console.error(`[poller] Ошибка раздела ${ref.nodeId}:`, (err as Error).message);
+      }
+    }
+    // Перепроверка открытых жалоб: страница могла получить вердикт без смены раздела.
+    resolved += await recheckOpenComplaints(client);
+    console.log(
+      `[poller] Цикл за ${((Date.now() - startedAt) / 1000).toFixed(0)}с: новых тем ${newThreads}, вердиктов ${resolved}`,
+    );
+  } finally {
+    running = false;
+  }
+}
+
+async function processItem(
+  client: Client,
+  serverId: string,
+  kind: string,
+  item: RssItem,
+): Promise<"new" | "known" | "resolved" | "skip"> {
+  const known = await getComplaintByThread(item.threadId);
+
+  // Тема в архиве «Рассмотренные» → вердикт.
+  if (kind === "reviewed") {
+    if (known && known.status !== "resolved") {
+      await resolveWithVerdict(client, known.id, known.thread_id, item.link);
+      return "resolved";
+    }
+    return known ? "known" : "skip"; // старая тема, которой не было в БД — пропускаем
+  }
+
+  if (known) {
+    // Префикс «РАССМОТРЕНО» в заголовке — вердикт вынесен, тема ещё в активном разделе.
+    if (known.status !== "resolved" && /^\s*(рассмотрено|решено|закрыто)/i.test(item.title)) {
+      await resolveWithVerdict(client, known.id, known.thread_id, item.link);
+      return "resolved";
+    }
+    return "known";
+  }
+
+  // Новая тема: скачиваем первый пост и ищем Static ID.
+  let staticIds: string[] = extractStaticIds(item.title);
+  let firstPost: string | null = item.body;
+  try {
+    if (firstPost === null || staticIds.length === 0) {
+      const posts = await fetchThreadPosts(item.link);
+      await sleep(config.fetchDelayMs);
+      const first = posts[0];
+      if (first) {
+        firstPost = first.text;
+        staticIds = [...new Set([...staticIds, ...extractStaticIds(first.text)])];
+      }
+    }
+  } catch (err) {
+    console.warn(`[poller] Не удалось открыть тему ${item.link}:`, (err as Error).message);
+  }
+
+  const { id: complaintId, inserted } = await upsertComplaint({
+    threadId: item.threadId,
+    serverId,
+    kind,
+    title: item.title,
+    url: item.link,
+    author: item.author,
+    staticIds,
+    firstPost: firstPost?.slice(0, 4000) ?? null,
+    createdAt: item.pubDate,
+  });
+  if (!inserted) return "known";
+
+  const matches = await findMatchingUsers(serverId, staticIds);
+  for (const match of matches) {
+    await insertNotification({
+      userId: match.user_id,
+      type: "new_complaint",
+      complaintId,
+      title: `Новая жалоба: ${item.title}`.slice(0, 250),
+      body: null,
+      link: item.link,
+    });
+    if (match.notify_new_complaint) {
+      await dmNewComplaint(client, match.user_id, {
+        title: item.title,
+        url: item.link,
+        serverId,
+        kind,
+        author: item.author,
+        staticIds,
+      });
+    }
+  }
+  return "new";
+}
+
+async function resolveWithVerdict(client: Client, complaintId: number, threadId: number, link: string): Promise<void> {
+  let verdict: string | null = null;
+  try {
+    const posts = await fetchThreadPosts(link);
+    await sleep(config.fetchDelayMs);
+    verdict = extractVerdict(posts);
+  } catch (err) {
+    console.warn(`[poller] Не удалось прочитать вердикт из ${link}:`, (err as Error).message);
+  }
+  await setStatus(complaintId, "resolved", verdict);
+
+  const complaint = await getComplaintByThread(threadId);
+  if (!complaint) return;
+  const matches = await findMatchingUsers(complaint.server_id, complaint.static_ids);
+  for (const match of matches) {
+    await insertNotification({
+      userId: match.user_id,
+      type: "verdict",
+      complaintId,
+      title: `Вердикт по жалобе: ${complaint.title}`.slice(0, 250),
+      body: verdict,
+      link,
+    });
+    if (match.notify_verdict) {
+      await dmVerdict(client, match.user_id, {
+        title: complaint.title,
+        url: link,
+        serverId: complaint.server_id,
+        kind: complaint.kind,
+        author: complaint.author,
+        staticIds: complaint.static_ids,
+        verdict: verdict ?? "Жалоба рассмотрена администрацией.",
+      });
+    }
+  }
+}
+
+/** Перепроверка открытых жалоб: страница темы могла получить вердикт без перемещения в архив. */
+async function recheckOpenComplaints(client: Client): Promise<number> {
+  const open = await listOpenComplaints(200);
+  let resolved = 0;
+  for (const c of open) {
+    // Только те, что давно не обновлялись проверкой, чтобы не гонять страницы подряд.
+    if (Date.now() - new Date((c as { updated_at?: string }).updated_at ?? 0).getTime() < 30 * 60 * 1000) continue;
+    try {
+      const posts = await fetchThreadPosts(c.url);
+      await sleep(config.fetchDelayMs);
+      const staffReplies = posts.filter((p) => p.isStaff && p.text.length > 20);
+      if (staffReplies.length > 0) {
+        await setStatus(c.id, "in_review");
+      }
+      const verdict = extractVerdict(posts);
+      if (verdict) {
+        await resolveWithVerdict(client, c.id, c.thread_id, c.url);
+        resolved++;
+      }
+    } catch {
+      /* тема могла быть удалена — пропускаем */
+    }
+  }
+  return resolved;
+}
+
+export function startPoller(client: Client): void {
+  const intervalMs = Math.max(2, config.pollMinutes) * 60 * 1000;
+  console.log(`[poller] Старт: интервал ${config.pollMinutes} мин`);
+  void pollOnce(client);
+  setInterval(() => void pollOnce(client), intervalMs);
+}
