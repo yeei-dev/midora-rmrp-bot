@@ -148,6 +148,22 @@ export async function ensureMonitorTables(): Promise<void> {
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
   await query(`CREATE INDEX IF NOT EXISTS bot_logs_created_idx ON bot_logs(created_at DESC)`);
+  await query(`CREATE TABLE IF NOT EXISTS moderators (
+    discord_id TEXT PRIMARY KEY,
+    note TEXT,
+    added_by TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await query(`CREATE TABLE IF NOT EXISTS support_requests (
+    id BIGSERIAL PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    username TEXT,
+    subject TEXT,
+    message TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'new',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await query(`CREATE INDEX IF NOT EXISTS support_requests_status_idx ON support_requests(status, created_at DESC)`);
 }
 
 /** Heartbeat после цикла поллинга: время, задержка форума, счётчики. */
